@@ -1,0 +1,403 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::LanguageExtensions
+Description: >-
+  SES kit - archive stack. Two Mail Manager archives (SG and HK data classes), one configuration
+  set per archive, one SES tenant per brand, an encrypted export bucket, and optional replication
+  of the export into a replica bucket in another Region.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: sampletest
+    AllowedPattern: "^[a-z][a-z0-9-]{2,20}$"
+    Description: Lowercase prefix for every resource name.
+  RetentionPeriod:
+    Type: String
+    Default: THREE_MONTHS
+    AllowedValues:
+      - THREE_MONTHS
+      - SIX_MONTHS
+      - NINE_MONTHS
+      - ONE_YEAR
+      - EIGHTEEN_MONTHS
+      - TWO_YEARS
+      - THIRTY_MONTHS
+      - THREE_YEARS
+      - FOUR_YEARS
+      - FIVE_YEARS
+      - SIX_YEARS
+      - SEVEN_YEARS
+      - EIGHT_YEARS
+      - NINE_YEARS
+      - TEN_YEARS
+      - PERMANENT
+    Description: How long each Mail Manager archive keeps messages.
+  Brands:
+    Type: CommaDelimitedList
+    Default: BrandA
+    AllowedPattern: "^[A-Za-z0-9]{1,30}$"
+    Description: >-
+      One SES tenant is created per entry. Entries must be alphanumeric. Each tenant can use both
+      configuration sets and the sending identity below.
+  SendingIdentityName:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. A verified identity (domain or address) to associate with every tenant. A tenant
+      needs at least one identity before it can send.
+  SuppressionScope:
+    Type: String
+    Default: ACCOUNT
+    AllowedValues: [ACCOUNT, TENANT]
+    Description: >-
+      ACCOUNT keeps the SES default, one suppression list shared by every brand. TENANT gives each
+      brand its own list, so a complaint about one brand does not block the others.
+  ReplicaBucketArn:
+    Type: String
+    Default: ""
+    Description: Optional. Bucket ARN created by the replica stack. Empty disables replication.
+  ReplicaKeyArn:
+    Type: String
+    Default: ""
+    Description: Required when ReplicaBucketArn is set. KMS key ARN created by the replica stack.
+  ObjectLockMode:
+    Type: String
+    Default: NONE
+    AllowedValues: [NONE, GOVERNANCE, COMPLIANCE]
+    Description: >-
+      S3 Object Lock default retention for the export bucket. COMPLIANCE cannot be shortened or
+      removed by anyone, including the account root user, until the retention ends.
+  ObjectLockDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    MaxValue: 36500
+  AccessLogBucketName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$"
+    Description: >-
+      Optional. Name of an existing bucket that receives S3 server access logs for the export bucket. It must be in the
+      same Region and account as this stack, grant s3:PutObject to logging.s3.amazonaws.com, use SSE-S3 (not
+      SSE-KMS) and have no Object Lock default retention. Leave empty for no access logging.
+
+Conditions:
+  HasAccessLog: !Not [!Equals [!Ref AccessLogBucketName, ""]]
+  HasIdentity: !Not [!Equals [!Ref SendingIdentityName, ""]]
+  HasReplica: !Not [!Equals [!Ref ReplicaBucketArn, ""]]
+  LockOn: !Not [!Equals [!Ref ObjectLockMode, NONE]]
+
+Resources:
+  ArchiveKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "${NamePrefix} archive and export key"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          # Archiving does not support confused-deputy condition keys (aws:SourceArn, aws:SourceAccount,
+          # aws:SourceOrgID, aws:SourceOrgPaths) in these policies, so the two ses.amazonaws.com
+          # statements below carry none. Documented exception, see
+          # https://docs.aws.amazon.com/ses/latest/dg/eb-policies.html (section "Permission policies
+          # for Email archiving").
+          - Sid: AllowSesToUseTheKey
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action:
+              - "kms:Decrypt"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: "*"
+          - Sid: AllowAccountIdentitiesToUseTheKeyThroughSes
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - "kms:Decrypt"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "ses.${AWS::Region}.amazonaws.com"
+          # Lets CloudWatch Logs encrypt the log groups of the export, send and events stacks with this key.
+          # Statement shape from https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/encrypt-log-data-kms.html
+          # ("Encrypt log data in CloudWatch Logs using AWS KMS"). The encryption context condition limits it to
+          # the Lambda log groups of this prefix in this account and Region.
+          - Sid: AllowCloudWatchLogsToUseTheKey
+            Effect: Allow
+            Principal:
+              Service: !Sub "logs.${AWS::Region}.amazonaws.com"
+            Action:
+              - "kms:Encrypt"
+              - "kms:Decrypt"
+              - "kms:ReEncrypt*"
+              - "kms:GenerateDataKey*"
+              - "kms:Describe*"
+            Resource: "*"
+            Condition:
+              ArnLike:
+                "kms:EncryptionContext:aws:logs:arn": !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${NamePrefix}-*"
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ArchiveKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${NamePrefix}-archive"
+      TargetKeyId: !Ref ArchiveKey
+
+  ExportBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${NamePrefix}-export-${AWS::AccountId}-${AWS::Region}"
+      # ACLs stay disabled (no OwnershipControls, so BucketOwnerEnforced); Private is the only AccessControl value that deploys that way.
+      AccessControl: Private
+      VersioningConfiguration:
+        Status: Enabled
+      ObjectLockEnabled: !If [LockOn, true, !Ref AWS::NoValue]
+      ObjectLockConfiguration: !If
+        - LockOn
+        - ObjectLockEnabled: Enabled
+          Rule:
+            DefaultRetention:
+              Mode: !Ref ObjectLockMode
+              Days: !Ref ObjectLockDays
+        - !Ref AWS::NoValue
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: "aws:kms"
+              KMSMasterKeyID: !GetAtt ArchiveKey.Arn
+      LoggingConfiguration: !If
+        - HasAccessLog
+        - DestinationBucketName: !Ref AccessLogBucketName
+          LogFilePrefix: !Sub "${AWS::StackName}/export-bucket/"
+        - !Ref AWS::NoValue
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      ReplicationConfiguration: !If
+        - HasReplica
+        - Role: !GetAtt ReplicationRole.Arn
+          Rules:
+            - Id: replicate-everything
+              Status: Enabled
+              Priority: 1
+              Filter:
+                Prefix: ""
+              DeleteMarkerReplication:
+                Status: Disabled
+              SourceSelectionCriteria:
+                SseKmsEncryptedObjects:
+                  Status: Enabled
+              Destination:
+                Bucket: !Ref ReplicaBucketArn
+                EncryptionConfiguration:
+                  ReplicaKmsKeyID: !Ref ReplicaKeyArn
+        - !Ref AWS::NoValue
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ExportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    # The cfn-guard rule wants Resource "*", which S3 rejects in a bucket policy; the real Deny below names the bucket and its objects (docs/threat-model.txt).
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_SSL_REQUESTS_ONLY
+    Properties:
+      Bucket: !Ref ExportBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # No aws:Source* conditions on the two ses.amazonaws.com statements: archiving does not
+          # support them (https://docs.aws.amazon.com/ses/latest/dg/eb-policies.html, section
+          # "Permission policies for Email archiving").
+          - Sid: AllowMailManagerExportList
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action:
+              - "s3:ListBucket"
+              - "s3:GetBucketLocation"
+            Resource: !GetAtt ExportBucket.Arn
+          - Sid: AllowMailManagerExportObjects
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action:
+              - "s3:PutObject"
+              - "s3:PutObjectAcl"
+              - "s3:PutObjectTagging"
+              - "s3:GetObject"
+            Resource: !Sub "${ExportBucket.Arn}/*"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ExportBucket.Arn
+              - !Sub "${ExportBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  ReplicationPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasReplica
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "s3:GetReplicationConfiguration"
+              - "s3:ListBucket"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${NamePrefix}-export-${AWS::AccountId}-${AWS::Region}"
+          - Effect: Allow
+            Action:
+              - "s3:GetObjectVersionForReplication"
+              - "s3:GetObjectVersionAcl"
+              - "s3:GetObjectVersionTagging"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${NamePrefix}-export-${AWS::AccountId}-${AWS::Region}/*"
+          # With Object Lock on, replication also reads the lock state of each source object.
+          - !If
+            - LockOn
+            - Effect: Allow
+              Action:
+                - "s3:GetObjectRetention"
+                - "s3:GetObjectLegalHold"
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${NamePrefix}-export-${AWS::AccountId}-${AWS::Region}/*"
+            - !Ref AWS::NoValue
+          - Effect: Allow
+            Action:
+              - "s3:ReplicateObject"
+              - "s3:ReplicateDelete"
+              - "s3:ReplicateTags"
+            Resource: !Sub "${ReplicaBucketArn}/*"
+          - Effect: Allow
+            Action: "kms:Decrypt"
+            Resource: !GetAtt ArchiveKey.Arn
+          - Effect: Allow
+            Action:
+              - "kms:Encrypt"
+              - "kms:GenerateDataKey"
+            Resource: !Ref ReplicaKeyArn
+
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: HasReplica
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - !Ref ReplicationPolicy
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ArchiveSg:
+    Type: AWS::SES::MailManagerArchive
+    DeletionPolicy: Retain  # compliance data; KmsKeyArn cannot change in place
+    UpdateReplacePolicy: Retain
+    Properties:
+      ArchiveName: !Sub "${NamePrefix}-sg"
+      KmsKeyArn: !GetAtt ArchiveKey.Arn
+      Retention:
+        RetentionPeriod: !Ref RetentionPeriod
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ArchiveHk:
+    Type: AWS::SES::MailManagerArchive
+    DeletionPolicy: Retain  # compliance data; KmsKeyArn cannot change in place
+    UpdateReplacePolicy: Retain
+    Properties:
+      ArchiveName: !Sub "${NamePrefix}-hk"
+      KmsKeyArn: !GetAtt ArchiveKey.Arn
+      Retention:
+        RetentionPeriod: !Ref RetentionPeriod
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ConfigSetSg:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: !Sub "${NamePrefix}-sg"
+      ArchivingOptions:
+        ArchiveArn: !GetAtt ArchiveSg.ArchiveArn
+      ReputationOptions:
+        ReputationMetricsEnabled: true
+      SendingOptions:
+        SendingEnabled: true
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ConfigSetHk:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: !Sub "${NamePrefix}-hk"
+      ArchivingOptions:
+        ArchiveArn: !GetAtt ArchiveHk.ArchiveArn
+      ReputationOptions:
+        ReputationMetricsEnabled: true
+      SendingOptions:
+        SendingEnabled: true
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  Fn::ForEach::Tenants:
+    - Brand
+    - !Ref Brands
+    - Tenant${Brand}:
+        Type: AWS::SES::Tenant
+        Properties:
+          TenantName: !Sub "${NamePrefix}-${Brand}"
+          ResourceAssociations:
+            - ResourceArn: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${ConfigSetSg}"
+            - ResourceArn: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${ConfigSetHk}"
+            - !If
+              - HasIdentity
+              - ResourceArn: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${SendingIdentityName}"
+              - !Ref AWS::NoValue
+          SuppressionAttributes:
+            SuppressionScope: !Ref SuppressionScope
+            SuppressedReasons: [BOUNCE, COMPLAINT]
+          Tags:
+            - {Key: sample, Value: ses-kit}
+
+Outputs:
+  ExportBucketName:
+    Value: !Ref ExportBucket
+  KeyArn:
+    Value: !GetAtt ArchiveKey.Arn
+  ArchiveSgId:
+    Value: !GetAtt ArchiveSg.ArchiveId
+  ArchiveHkId:
+    Value: !GetAtt ArchiveHk.ArchiveId
+  ConfigSetSgName:
+    Value: !Ref ConfigSetSg
+  ConfigSetHkName:
+    Value: !Ref ConfigSetHk

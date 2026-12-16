@@ -1,0 +1,602 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SES kit - send stack. One shared, rate-limited egress for every system that calls enqueue():
+  a transactional queue and a bulk queue, a dispatcher Lambda that runs once a minute and paces
+  sends with a token bucket, dead-letter queues, and alarms.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: sampletest
+    AllowedPattern: "^[a-z][a-z0-9-]{2,20}$"
+  CodeBucket:
+    Type: String
+  CodeKey:
+    Type: String
+  ConfigurationSet:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. Messages that name no configuration set are sent through this one so they are archived
+      and evented. scripts/deploy.sh passes the SG configuration set of the archive stack.
+  Utilization:
+    Type: String
+    Default: "0.8"
+    AllowedPattern: "^(0\\.[0-9]*[1-9][0-9]*|1(\\.0+)?)$"
+    Description: >-
+      Share of the account MaxSendRate this dispatcher may use, above 0 and at most 1. Leave room for
+      other senders.
+  RateCap:
+    Type: String
+    Default: "0"
+    AllowedPattern: "^[0-9]+(\\.[0-9]+)?$"
+    Description: Optional hard cap in messages per second. 0 means no cap beyond Utilization.
+  SendWorkers:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 32
+    Description: >-
+      Number of SES calls the dispatcher may have in flight at once. The token bucket still sets the
+      average rate (Utilization times the account MaxSendRate, or RateCap); workers only let the calls
+      overlap, so a slow SES round trip does not hold the rate down. The dispatcher pulls up to 10
+      messages at a time; with 10 workers a pull is sent in one wave.
+  DispatcherMemoryMb:
+    Type: Number
+    Default: 1769
+    MinValue: 512
+    MaxValue: 10240
+    Description: >-
+      Lambda memory of the dispatcher. CPU scales with memory; the dispatcher is CPU bound. Measured on
+      one run in 2026-12 with 3000 queued messages and 10 send workers: 256 MB about 13 messages/s,
+      1024 MB about 27/s, 1769 MB about 33 to 36/s. 1769 MB is one full vCPU.
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Optional. Subnets to attach the dispatcher function to. Give SubnetIds and SecurityGroupIds together, or neither (no VPC). In a VPC
+      the dispatcher function reaches AWS only through NAT or interface endpoints; docs/operations.md lists the endpoints.
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Security groups for the dispatcher function; see SubnetIds.
+  BulkAgeAlarmSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 60
+    Description: Alarm when the oldest bulk message has waited this long.
+  KeyArn:
+    Type: String
+    Description: KMS key of the archive that also encrypts the dedupe table (output KeyArn of the archive stack).
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional address that receives alerts. The recipient must confirm the subscription.
+  AlertTopicKmsKeyId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)?$"
+    Description: >-
+      Optional customer managed KMS key ARN for the alert topic (a key ARN, not an alias or id). Its key
+      policy must allow cloudwatch.amazonaws.com to kms:Decrypt and kms:GenerateDataKey*; EventBridge does
+      not publish to this topic. The dispatcher does not publish to the topic. Leave empty for an
+      unencrypted topic; alerts carry masked addresses and no message bodies. The AWS managed SNS key
+      cannot be used because CloudWatch alarms cannot publish to a topic encrypted with it.
+  AccessLogBucketName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$"
+    Description: >-
+      Optional. Name of an existing bucket that receives S3 server access logs for the payload bucket. It must be in the
+      same Region and account as this stack, grant s3:PutObject to logging.s3.amazonaws.com, use SSE-S3 (not
+      SSE-KMS) and have no Object Lock default retention. Leave empty for no access logging.
+
+Rules:
+  # Rules can use only the rule functions, not Fn::Join, so the lists are compared member by member with "" (an unset
+  # CommaDelimitedList is [""]).
+  SubnetsNeedSecurityGroups:
+    RuleCondition:
+      Fn::Not:
+        - Fn::EachMemberEquals: [!Ref SubnetIds, ""]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::EachMemberEquals: [!Ref SecurityGroupIds, ""]
+        AssertDescription: SubnetIds is set, so SecurityGroupIds must be set too (both or neither).
+  SecurityGroupsNeedSubnets:
+    RuleCondition:
+      Fn::Not:
+        - Fn::EachMemberEquals: [!Ref SecurityGroupIds, ""]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::EachMemberEquals: [!Ref SubnetIds, ""]
+        AssertDescription: SecurityGroupIds is set, so SubnetIds must be set too (both or neither).
+
+Conditions:
+  HasVpc: !Not
+    - !And
+      - !Equals [!Join ["", !Ref SubnetIds], ""]
+      - !Equals [!Join ["", !Ref SecurityGroupIds], ""]
+  HasAccessLog: !Not [!Equals [!Ref AccessLogBucketName, ""]]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasTopicKey: !Not [!Equals [!Ref AlertTopicKmsKeyId, ""]]
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${NamePrefix}-send-alerts"
+      KmsMasterKeyId: !If [HasTopicKey, !Ref AlertTopicKmsKeyId, !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  TransactionalDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-transactional-dlq"
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  BulkDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-bulk-dlq"
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  TransactionalQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-transactional"
+      VisibilityTimeout: 120
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TransactionalDlq.Arn
+        # 100, not a small number: the dispatcher releases held messages repeatedly during quota or
+        # account pauses, and every release counts as a receive. The dispatcher dead-letters real
+        # poison messages itself, so the redrive limit is only a backstop.
+        maxReceiveCount: 100
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  BulkQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-bulk"
+      VisibilityTimeout: 120
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt BulkDlq.Arn
+        # 100, not a small number: the dispatcher releases held messages repeatedly during quota or
+        # account pauses, and every release counts as a receive. The dispatcher dead-letters real
+        # poison messages itself, so the redrive limit is only a backstop.
+        maxReceiveCount: 100
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  FunctionDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-send-function-dlq"
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  DedupeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: id, KeyType: HASH}
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KeyArn
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  PayloadBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${NamePrefix}-payloads-${AWS::AccountId}-${AWS::Region}"
+      # ACLs stay disabled (no OwnershipControls, so BucketOwnerEnforced); Private is the only AccessControl value that deploys that way.
+      AccessControl: Private
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LoggingConfiguration: !If
+        - HasAccessLog
+        - DestinationBucketName: !Ref AccessLogBucketName
+          LogFilePrefix: !Sub "${AWS::StackName}/payload-bucket/"
+        - !Ref AWS::NoValue
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-payloads
+            Status: Enabled
+            Prefix: payloads/
+            ExpirationInDays: 15  # the queues keep messages for 14 days; a payload must outlive its message
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1  # expiring the current version leaves a delete marker; the version behind it goes after a day
+          # S3 does not accept ExpiredObjectDeleteMarker together with a number of days, so this is a second rule.
+          - Id: remove-lone-delete-markers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  PayloadBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    # The cfn-guard rule wants Resource "*", which S3 rejects in a bucket policy; the real Deny below names the bucket and its objects (docs/threat-model.txt).
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_SSL_REQUESTS_ONLY
+    Properties:
+      Bucket: !Ref PayloadBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt PayloadBucket.Arn
+              - !Sub "${PayloadBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${NamePrefix}-dispatcher"
+      RetentionInDays: 30
+      KmsKeyId: !Ref KeyArn
+
+  FunctionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "logs:CreateLogStream"
+              - "logs:PutLogEvents"
+            Resource: !GetAtt FunctionLogs.Arn
+          - Effect: Allow
+            Action:
+              - "sqs:ReceiveMessage"
+              - "sqs:DeleteMessage"
+              - "sqs:ChangeMessageVisibility"
+            Resource:
+              - !GetAtt TransactionalQueue.Arn
+              - !GetAtt BulkQueue.Arn
+          - Effect: Allow
+            Action: "sqs:SendMessage"
+            Resource:
+              - !GetAtt TransactionalDlq.Arn
+              - !GetAtt BulkDlq.Arn
+          - Effect: Allow
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt FunctionDlq.Arn
+          # The function's log group is encrypted with the archive key. The key policy lets CloudWatch Logs use the key; this
+          # statement lets the role write encrypted log data through the logs service and nothing else.
+          - Effect: Allow
+            Action:
+              - "kms:Encrypt"
+              - "kms:Decrypt"
+              - "kms:ReEncrypt*"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: !Ref KeyArn
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+          - Effect: Allow
+            Action:
+              - "dynamodb:GetItem"
+              - "dynamodb:PutItem"
+            Resource: !GetAtt DedupeTable.Arn
+          - Effect: Allow
+            Action:
+              - "kms:Decrypt"
+              - "kms:GenerateDataKey"
+              - "kms:DescribeKey"
+            Resource: !Ref KeyArn
+          - Effect: Allow
+            Action: "s3:GetObject"
+            Resource: !Sub "${PayloadBucket.Arn}/payloads/*"
+          - Effect: Allow
+            Action: "ses:GetAccount"
+            Resource: "*"
+          - Effect: Allow
+            Action: "ses:SendEmail"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
+              - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*"
+              - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:tenant/*"
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - !Ref FunctionPolicy
+        - !If [HasVpc, !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  Function:
+    Type: AWS::Lambda::Function
+    # The policy with the permission to send to the dead-letter queue exists before Lambda checks the target (the role is
+    # already a dependency through its GetAtt).
+    DependsOn:
+      - FunctionPolicy
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-dispatcher"
+      Runtime: python3.13
+      Handler: ses_kit.send.dispatcher.lambda_handler
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Role: !GetAtt FunctionRole.Arn
+      Timeout: 70
+      MemorySize: !Ref DispatcherMemoryMb
+      ReservedConcurrentExecutions: 1
+      DeadLetterConfig:
+        TargetArn: !GetAtt FunctionDlq.Arn
+      # Without a VPC both lists are empty, so a stack that goes back to no VPC detaches the function.
+      VpcConfig:
+        SubnetIds: !If [HasVpc, !Ref SubnetIds, []]
+        SecurityGroupIds: !If [HasVpc, !Ref SecurityGroupIds, []]
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogs
+      Environment:
+        Variables:
+          TX_QUEUE_URL: !Ref TransactionalQueue
+          BULK_QUEUE_URL: !Ref BulkQueue
+          TX_DLQ_URL: !Ref TransactionalDlq
+          BULK_DLQ_URL: !Ref BulkDlq
+          DEDUPE_TABLE: !Ref DedupeTable
+          CONFIGURATION_SET: !Ref ConfigurationSet
+          UTILIZATION: !Ref Utilization
+          RATE_CAP: !Ref RateCap
+          RUN_SECONDS: "55"
+          SEND_WORKERS: !Ref SendWorkers
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  FunctionInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Function
+      Qualifier: "$LATEST"
+      # A new run starts every minute, so a failed run is not retried; its event goes to the dead-letter queue.
+      MaximumRetryAttempts: 0
+      # An event older than one hour is dropped, not retried.
+      MaximumEventAgeInSeconds: 3600
+
+  EveryMinute:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Start one dispatcher run per minute. A run lasts about 55 seconds.
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Id: dispatcher
+          Arn: !GetAtt Function.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 0
+
+  EveryMinutePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: "lambda:InvokeFunction"
+      FunctionName: !Ref Function
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EveryMinute.Arn
+
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-dispatcher-errors"
+      AlarmDescription: The dispatcher Lambda raised errors in 3 of the last 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - {Name: FunctionName, Value: !Ref Function}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  FunctionDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-send-function-dlq"
+      AlarmDescription: >-
+        An asynchronous invocation of the dispatcher failed and its event is in the function dead-letter queue
+        (see docs/operations.md, "Function dead-letter queue").
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt FunctionDlq.QueueName}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  PausedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-dispatcher-paused"
+      AlarmDescription: >-
+        The dispatcher stopped sending because the 24-hour quota is used up, or sending is paused
+        or suspended. Messages stay in the queues.
+      Namespace: SesKit/Send
+      MetricName: Paused
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  DeleteFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-dispatcher-delete-failures"
+      AlarmDescription: >-
+        Mail was sent but could not be removed from the queue (check the dispatcher role permissions
+        on SQS and KMS); it will be sent again after the dedupe window.
+      Namespace: SesKit/Send
+      MetricName: DeleteFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  TransactionalAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-transactional-waiting"
+      AlarmDescription: A transactional message has waited more than two minutes.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt TransactionalQueue.QueueName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 120
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  BulkAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-bulk-waiting"
+      AlarmDescription: A bulk message has waited longer than the configured limit.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt BulkQueue.QueueName}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref BulkAgeAlarmSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  TransactionalDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-transactional-dlq"
+      AlarmDescription: A transactional message reached the dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt TransactionalDlq.QueueName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  BulkDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-bulk-dlq"
+      AlarmDescription: A bulk message reached the dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt BulkDlq.QueueName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  TransactionalQueueUrl:
+    Value: !Ref TransactionalQueue
+  BulkQueueUrl:
+    Value: !Ref BulkQueue
+  TransactionalDlqUrl:
+    Value: !Ref TransactionalDlq
+  BulkDlqUrl:
+    Value: !Ref BulkDlq
+  PayloadBucketName:
+    Value: !Ref PayloadBucket
+  DedupeTableName:
+    Value: !Ref DedupeTable
+  AlertTopicArn:
+    Value: !Ref AlertTopic

@@ -1,0 +1,10 @@
+[project]
+name = "ses-kit"
+version = "0.1.0"
+description = "Sample: compliant archiving and resilient sending on Amazon SES"
+requires-python = ">=3.11"
+dependencies = ["boto3>=1.35"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests/unit"]

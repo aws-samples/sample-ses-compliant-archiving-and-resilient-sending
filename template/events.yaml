@@ -1,0 +1,454 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SES kit - events stack. Sends bounce, complaint and reject events from the two configuration
+  sets to EventBridge, raises an alert when a message was not delivered because the address is on
+  a suppression list, and runs a daily digest of newly suppressed addresses as a safety net
+  (EventBridge delivery of SES events is best effort).
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: sampletest
+    AllowedPattern: "^[a-z][a-z0-9-]{2,20}$"
+  CodeBucket:
+    Type: String
+  CodeKey:
+    Type: String
+  ConfigSetSgName:
+    Type: String
+    Description: Configuration set name (output of the archive stack).
+  ConfigSetHkName:
+    Type: String
+  KeyArn:
+    Type: String
+    Description: KMS key of the archive that also encrypts the log groups (output KeyArn of the archive stack).
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Optional. Subnets to attach the two Lambda functions to. Give SubnetIds and SecurityGroupIds together, or neither (no
+      VPC). In a VPC the functions reach AWS only through NAT or interface endpoints; docs/operations.md lists the endpoints.
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Security groups for the two Lambda functions; see SubnetIds.
+  ShowAddresses:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: When false, recipient addresses in alerts are masked (j***@example.com).
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional address that receives alerts. The recipient must confirm the subscription.
+  AlertTopicKmsKeyId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)?$"
+    Description: >-
+      Optional customer managed KMS key ARN for the alert topic (a key ARN, not an alias or id). Its key
+      policy must allow cloudwatch.amazonaws.com to kms:Decrypt and kms:GenerateDataKey*; EventBridge does
+      not publish to this topic. The Lambda roles are allowed by IAM in this template plus the key policy
+      root statement (the default key policy). Leave empty for an unencrypted topic; alerts carry masked
+      addresses and no message bodies. The AWS managed SNS key cannot be used because CloudWatch alarms
+      cannot publish to a topic encrypted with it.
+
+Rules:
+  # Rules can use only the rule functions, not Fn::Join, so the lists are compared member by member with "" (an unset
+  # CommaDelimitedList is [""]).
+  SubnetsNeedSecurityGroups:
+    RuleCondition:
+      Fn::Not:
+        - Fn::EachMemberEquals: [!Ref SubnetIds, ""]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::EachMemberEquals: [!Ref SecurityGroupIds, ""]
+        AssertDescription: SubnetIds is set, so SecurityGroupIds must be set too (both or neither).
+  SecurityGroupsNeedSubnets:
+    RuleCondition:
+      Fn::Not:
+        - Fn::EachMemberEquals: [!Ref SecurityGroupIds, ""]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::EachMemberEquals: [!Ref SubnetIds, ""]
+        AssertDescription: SecurityGroupIds is set, so SubnetIds must be set too (both or neither).
+
+Conditions:
+  HasVpc: !Not
+    - !And
+      - !Equals [!Join ["", !Ref SubnetIds], ""]
+      - !Equals [!Join ["", !Ref SecurityGroupIds], ""]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasTopicKey: !Not [!Equals [!Ref AlertTopicKmsKeyId, ""]]
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${NamePrefix}-event-alerts"
+      KmsMasterKeyId: !If [HasTopicKey, !Ref AlertTopicKmsKeyId, !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  SgEvents:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Properties:
+      ConfigurationSetName: !Ref ConfigSetSgName
+      EventDestination:
+        Name: !Sub "${NamePrefix}-to-eventbridge"
+        Enabled: true
+        MatchingEventTypes: [bounce, complaint, reject]
+        EventBridgeDestination:
+          EventBusArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+
+  HkEvents:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Properties:
+      ConfigurationSetName: !Ref ConfigSetHkName
+      EventDestination:
+        Name: !Sub "${NamePrefix}-to-eventbridge"
+        Enabled: true
+        MatchingEventTypes: [bounce, complaint, reject]
+        EventBridgeDestination:
+          EventBusArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+
+  AlertLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${NamePrefix}-event-alert"
+      RetentionInDays: 90
+      KmsKeyId: !Ref KeyArn
+
+  DigestLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${NamePrefix}-suppression-digest"
+      RetentionInDays: 90
+      KmsKeyId: !Ref KeyArn
+
+  FunctionDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-events-function-dlq"
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "logs:CreateLogStream"
+              - "logs:PutLogEvents"
+            Resource: !GetAtt AlertLogs.Arn
+          - Effect: Allow
+            Action: "sns:Publish"
+            Resource: !Ref AlertTopic
+          - Effect: Allow
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt FunctionDlq.Arn
+          # The function's log group is encrypted with the archive key. The key policy lets CloudWatch Logs use the key; this
+          # statement lets the role write encrypted log data through the logs service and nothing else.
+          - Effect: Allow
+            Action:
+              - "kms:Encrypt"
+              - "kms:Decrypt"
+              - "kms:ReEncrypt*"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: !Ref KeyArn
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+          - !If
+            - HasTopicKey
+            - Effect: Allow
+              Action:
+                - "kms:GenerateDataKey"
+                - "kms:Decrypt"
+              Resource: !Ref AlertTopicKmsKeyId
+            - !Ref AWS::NoValue
+
+  AlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - !Ref AlertPolicy
+        - !If [HasVpc, !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  DigestPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "logs:CreateLogStream"
+              - "logs:PutLogEvents"
+            Resource: !GetAtt DigestLogs.Arn
+          - Effect: Allow
+            Action: "sns:Publish"
+            Resource: !Ref AlertTopic
+          - Effect: Allow
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt FunctionDlq.Arn
+          # The function's log group is encrypted with the archive key. The key policy lets CloudWatch Logs use the key; this
+          # statement lets the role write encrypted log data through the logs service and nothing else.
+          - Effect: Allow
+            Action:
+              - "kms:Encrypt"
+              - "kms:Decrypt"
+              - "kms:ReEncrypt*"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: !Ref KeyArn
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+          - !If
+            - HasTopicKey
+            - Effect: Allow
+              Action:
+                - "kms:GenerateDataKey"
+                - "kms:Decrypt"
+              Resource: !Ref AlertTopicKmsKeyId
+            - !Ref AWS::NoValue
+          - Effect: Allow
+            Action: "ses:ListSuppressedDestinations"
+            Resource: "*"
+
+  DigestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - !Ref DigestPolicy
+        - !If [HasVpc, !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertFunction:
+    Type: AWS::Lambda::Function
+    # The policy with the permission to send to the dead-letter queue exists before Lambda checks the target (the role is
+    # already a dependency through its GetAtt).
+    DependsOn:
+      - AlertPolicy
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-event-alert"
+      Runtime: python3.13
+      Handler: ses_kit.events.alert.lambda_handler
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Role: !GetAtt AlertRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      ReservedConcurrentExecutions: 5  # a literal: cfn-guard LAMBDA_CONCURRENCY_CHECK cannot read a parameter reference
+      DeadLetterConfig:
+        TargetArn: !GetAtt FunctionDlq.Arn
+      # Without a VPC both lists are empty, so a stack that goes back to no VPC detaches the function.
+      VpcConfig:
+        SubnetIds: !If [HasVpc, !Ref SubnetIds, []]
+        SecurityGroupIds: !If [HasVpc, !Ref SecurityGroupIds, []]
+      LoggingConfig:
+        LogGroup: !Ref AlertLogs
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          SHOW_ADDRESSES: !Ref ShowAddresses
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  DigestFunction:
+    Type: AWS::Lambda::Function
+    # The policy with the permission to send to the dead-letter queue exists before Lambda checks the target (the role is
+    # already a dependency through its GetAtt).
+    DependsOn:
+      - DigestPolicy
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-suppression-digest"
+      Runtime: python3.13
+      Handler: ses_kit.events.digest.lambda_handler
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Role: !GetAtt DigestRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      ReservedConcurrentExecutions: 1  # a literal: cfn-guard LAMBDA_CONCURRENCY_CHECK cannot read a parameter reference
+      DeadLetterConfig:
+        TargetArn: !GetAtt FunctionDlq.Arn
+      # Without a VPC both lists are empty, so a stack that goes back to no VPC detaches the function.
+      VpcConfig:
+        SubnetIds: !If [HasVpc, !Ref SubnetIds, []]
+        SecurityGroupIds: !If [HasVpc, !Ref SecurityGroupIds, []]
+      LoggingConfig:
+        LogGroup: !Ref DigestLogs
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          SHOW_ADDRESSES: !Ref ShowAddresses
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Qualifier: "$LATEST"
+      # An event that fails twice more goes to the dead-letter queue; the daily digest is the safety net behind it.
+      MaximumRetryAttempts: 2
+      # An event older than one hour is dropped, not retried.
+      MaximumEventAgeInSeconds: 3600
+
+  DigestInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref DigestFunction
+      Qualifier: "$LATEST"
+      # A failed daily run is retried twice; after that its event goes to the dead-letter queue.
+      MaximumRetryAttempts: 2
+      # An event older than one hour is dropped, not retried.
+      MaximumEventAgeInSeconds: 3600
+
+  SuppressedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: A bounce or complaint event that says the address was already on a suppression list.
+      State: ENABLED
+      EventPattern:
+        source: [aws.ses]
+        detail-type: [Email Bounced, Email Complaint Received]
+        $or:
+          - detail:
+              bounce:
+                bounceSubType:
+                  - prefix: "On"
+                  - Suppressed
+          - detail:
+              complaint:
+                complaintSubType:
+                  - prefix: "On"
+      Targets:
+        - Id: alert
+          Arn: !GetAtt AlertFunction.Arn
+
+  RejectedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: SES accepted a message and then rejected it (for example a virus was found).
+      State: ENABLED
+      EventPattern:
+        source: [aws.ses]
+        detail-type: [Email Rejected]
+      Targets:
+        - Id: alert
+          Arn: !GetAtt AlertFunction.Arn
+
+  SuppressedRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: "lambda:InvokeFunction"
+      FunctionName: !Ref AlertFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SuppressedRule.Arn
+
+  RejectedRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: "lambda:InvokeFunction"
+      FunctionName: !Ref AlertFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RejectedRule.Arn
+
+  DigestSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Daily digest of newly suppressed addresses.
+      ScheduleExpression: cron(0 1 * * ? *)
+      State: ENABLED
+      Targets:
+        - Id: digest
+          Arn: !GetAtt DigestFunction.Arn
+
+  DigestPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: "lambda:InvokeFunction"
+      FunctionName: !Ref DigestFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DigestSchedule.Arn
+
+  AlertErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-event-alert-errors"
+      AlarmDescription: The alert formatter raised an error, so an SES event may not have been reported.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - {Name: FunctionName, Value: !Ref AlertFunction}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  FunctionDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-events-function-dlq"
+      AlarmDescription: >-
+        An asynchronous invocation of the alert or digest function failed and its event is in the function
+        dead-letter queue (see docs/operations.md, "Function dead-letter queue").
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt FunctionDlq.QueueName}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic

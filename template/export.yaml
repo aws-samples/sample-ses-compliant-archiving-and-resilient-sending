@@ -1,0 +1,412 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SES kit - export stack. A scheduled Lambda exports each archive one whole local day at a time,
+  splits a range in half when the service says it is too large, and moves its cursor only after
+  every slice of the day succeeded. Alarms fire when a day is not exported.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: sampletest
+    AllowedPattern: "^[a-z][a-z0-9-]{2,20}$"
+  CodeBucket:
+    Type: String
+    Description: Bucket that holds the code package uploaded by scripts/deploy.sh.
+  CodeKey:
+    Type: String
+  ArchiveSgId:
+    Type: String
+    Description: Mail Manager archive id (output of the archive stack).
+  ArchiveHkId:
+    Type: String
+  ExportBucketName:
+    Type: String
+  KeyArn:
+    Type: String
+    Description: KMS key of the archive and the export bucket (output KeyArn of the archive stack).
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Optional. Subnets to attach the exporter function to. Give SubnetIds and SecurityGroupIds together, or neither (no VPC). In a VPC
+      the exporter function reaches AWS only through NAT or interface endpoints; docs/operations.md lists the endpoints.
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Security groups for the exporter function; see SubnetIds.
+  TimeZone:
+    Type: String
+    Default: Asia/Shanghai
+    Description: IANA zone that defines a "day" for the export windows and S3 prefixes.
+  MaxResults:
+    Type: Number
+    Default: 250000
+    MinValue: 1
+    MaxValue: 250000
+    Description: >-
+      Upper bound passed to StartArchiveExport (measured on one run in 2026-12: the service accepts 1 to
+      250000 and rejects 250001 and above). When more messages match than MaxResults, the export still ends
+      COMPLETED with no error and holds MaxResults + 1 messages, so the exporter counts the .eml objects it
+      finds in S3 and splits the range in half whenever the count reaches MaxResults. It also splits a range
+      when the service reports "Too many messages match the search filter". A truncated export is left in S3
+      as a duplicate source, never deleted.
+  LookbackDays:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 30
+    Description: On the very first run, how many days back the cursor starts.
+  SettleHours:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 24
+    Description: >-
+      Archiving is asynchronous. A local day is exported only when this many hours have passed since
+      it ended, so late-arriving messages are in the archive before the export starts.
+  ScheduleExpression:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often to check for finished days. A run with nothing to do ends in seconds.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional address that receives alerts. The recipient must confirm the subscription.
+  AlertTopicKmsKeyId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)?$"
+    Description: >-
+      Optional customer managed KMS key ARN for the alert topic (a key ARN, not an alias or id). Its key
+      policy must allow cloudwatch.amazonaws.com to kms:Decrypt and kms:GenerateDataKey*; EventBridge does
+      not publish to this topic. The Lambda role is allowed by IAM in this template plus the key policy
+      root statement (the default key policy). Leave empty for an unencrypted topic; alerts carry masked
+      addresses and no message bodies. The AWS managed SNS key cannot be used because CloudWatch alarms
+      cannot publish to a topic encrypted with it.
+
+Rules:
+  # Rules can use only the rule functions, not Fn::Join, so the lists are compared member by member with "" (an unset
+  # CommaDelimitedList is [""]).
+  SubnetsNeedSecurityGroups:
+    RuleCondition:
+      Fn::Not:
+        - Fn::EachMemberEquals: [!Ref SubnetIds, ""]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::EachMemberEquals: [!Ref SecurityGroupIds, ""]
+        AssertDescription: SubnetIds is set, so SecurityGroupIds must be set too (both or neither).
+  SecurityGroupsNeedSubnets:
+    RuleCondition:
+      Fn::Not:
+        - Fn::EachMemberEquals: [!Ref SecurityGroupIds, ""]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::EachMemberEquals: [!Ref SubnetIds, ""]
+        AssertDescription: SecurityGroupIds is set, so SubnetIds must be set too (both or neither).
+
+Conditions:
+  HasVpc: !Not
+    - !And
+      - !Equals [!Join ["", !Ref SubnetIds], ""]
+      - !Equals [!Join ["", !Ref SecurityGroupIds], ""]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasTopicKey: !Not [!Equals [!Ref AlertTopicKmsKeyId, ""]]
+
+Resources:
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KeyArn
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${NamePrefix}-export-alerts"
+      KmsMasterKeyId: !If [HasTopicKey, !Ref AlertTopicKmsKeyId, !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  FunctionDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${NamePrefix}-export-function-dlq"
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: alias/aws/sqs
+      SqsManagedSseEnabled: false
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  FunctionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - "logs:CreateLogStream"
+              - "logs:PutLogEvents"
+            Resource: !GetAtt FunctionLogs.Arn
+          - Effect: Allow
+            Action:
+              - "dynamodb:GetItem"
+              - "dynamodb:PutItem"
+            Resource: !GetAtt StateTable.Arn
+          - Effect: Allow
+            Action: "sns:Publish"
+            Resource: !Ref AlertTopic
+          - Effect: Allow
+            Action: "sqs:SendMessage"
+            Resource: !GetAtt FunctionDlq.Arn
+          # The function's log group is encrypted with the archive key. The key policy lets CloudWatch Logs use the key; this
+          # statement lets the role write encrypted log data through the logs service and nothing else.
+          - Effect: Allow
+            Action:
+              - "kms:Encrypt"
+              - "kms:Decrypt"
+              - "kms:ReEncrypt*"
+              - "kms:GenerateDataKey*"
+              - "kms:DescribeKey"
+            Resource: !Ref KeyArn
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+          # Mail Manager checks the caller's own S3 write access to the destination with forward access
+          # sessions, so this role needs these S3 actions and the key actions below. Source:
+          # https://docs.aws.amazon.com/ses/latest/dg/eb-policies.html, section "Permission policies
+          # for Email archiving".
+          - Effect: Allow
+            Action:
+              - "s3:ListBucket"
+              - "s3:GetBucketLocation"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${ExportBucketName}"
+          - Effect: Allow
+            Action:
+              - "s3:PutObject"
+              - "s3:PutObjectAcl"
+              - "s3:PutObjectTagging"
+              - "s3:GetObject"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${ExportBucketName}/*"
+          - Effect: Allow
+            Action:
+              - "kms:GenerateDataKey"
+              - "kms:Decrypt"
+              - "kms:DescribeKey"
+            Resource: !Ref KeyArn
+          - !If
+            - HasTopicKey
+            - Effect: Allow
+              Action:
+                - "kms:GenerateDataKey"
+                - "kms:Decrypt"
+              Resource: !Ref AlertTopicKmsKeyId
+            - !Ref AWS::NoValue
+          # Tested on 2026-12-16 in a real account, one run: with a role that lists only these two archive
+          # ARNs for both actions, StartArchiveExport on one of the two archives and GetArchiveExport of its
+          # export succeeded, and StartArchiveExport on a third archive was refused with AccessDeniedException
+          # (no identity-based policy allows ses:StartArchiveExport). So both actions are scoped to the two archives.
+          - Effect: Allow
+            Action:
+              - "ses:StartArchiveExport"
+              - "ses:GetArchiveExport"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:mailmanager-archive/${ArchiveSgId}"
+              - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:mailmanager-archive/${ArchiveHkId}"
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - !Ref FunctionPolicy
+        - !If [HasVpc, !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", !Ref AWS::NoValue]
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${NamePrefix}-exporter"
+      RetentionInDays: 90
+      KmsKeyId: !Ref KeyArn
+
+  Function:
+    Type: AWS::Lambda::Function
+    # The policy with the permission to send to the dead-letter queue exists before Lambda checks the target (the role is
+    # already a dependency through its GetAtt).
+    DependsOn:
+      - FunctionPolicy
+    Properties:
+      FunctionName: !Sub "${NamePrefix}-exporter"
+      Runtime: python3.13
+      Handler: ses_kit.export.exporter.lambda_handler
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Role: !GetAtt FunctionRole.Arn
+      Timeout: 900
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      DeadLetterConfig:
+        TargetArn: !GetAtt FunctionDlq.Arn
+      # Without a VPC both lists are empty, so a stack that goes back to no VPC detaches the function.
+      VpcConfig:
+        SubnetIds: !If [HasVpc, !Ref SubnetIds, []]
+        SecurityGroupIds: !If [HasVpc, !Ref SecurityGroupIds, []]
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogs
+      Environment:
+        Variables:
+          ARCHIVES: !Sub >-
+            [{"name":"sg","archive_id":"${ArchiveSgId}","bucket":"${ExportBucketName}","prefix":"sg-customers"},
+            {"name":"hk","archive_id":"${ArchiveHkId}","bucket":"${ExportBucketName}","prefix":"hk-customers"}]
+          TABLE: !Ref StateTable
+          TOPIC_ARN: !Ref AlertTopic
+          TIMEZONE: !Ref TimeZone
+          MAX_RESULTS: !Ref MaxResults
+          LOOKBACK_DAYS: !Ref LookbackDays
+          SETTLE_HOURS: !Ref SettleHours
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  FunctionInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Function
+      Qualifier: "$LATEST"
+      # The schedule starts the next run in an hour, so a failed run is not retried; its event goes to the dead-letter queue.
+      MaximumRetryAttempts: 0
+      # An event older than one hour is dropped, not retried.
+      MaximumEventAgeInSeconds: 3600
+
+  Schedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Check for finished days to export.
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: exporter
+          Arn: !GetAtt Function.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 0
+
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: "lambda:InvokeFunction"
+      FunctionName: !Ref Function
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Schedule.Arn
+
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-exporter-errors"
+      AlarmDescription: The exporter Lambda raised an error.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - {Name: FunctionName, Value: !Ref Function}
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  FunctionDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-export-function-dlq"
+      AlarmDescription: >-
+        An asynchronous invocation of the exporter failed and its event is in the function dead-letter queue
+        (see docs/operations.md, "Function dead-letter queue").
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt FunctionDlq.QueueName}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  DaysBehindSgAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-export-behind-sg"
+      AlarmDescription: A finished day of the SG archive has not been exported for three hours.
+      Namespace: SesKit/Export
+      MetricName: DaysBehind
+      Dimensions:
+        - {Name: Archive, Value: sg}
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  DaysBehindHkAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${NamePrefix}-export-behind-hk"
+      AlarmDescription: A finished day of the HK archive has not been exported for three hours.
+      Namespace: SesKit/Export
+      MetricName: DaysBehind
+      Dimensions:
+        - {Name: Archive, Value: hk}
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  StateTableName:
+    Value: !Ref StateTable
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  FunctionName:
+    Value: !Ref Function

@@ -1,0 +1,446 @@
+SES COMPLIANT ARCHIVING AND RESILIENT SENDING - THREAT MODEL
+
+This sample is not intended for production use as is. Review, test and adapt it to your own
+requirements before relying on it. This document describes what the kit does about the
+threats below and what it leaves to you. "Tested" means it ran in a real account (see the
+README for the conditions and the number of runs); "inferred" means it follows from the code
+or from AWS documentation and was not run.
+
+
+SCOPE
+
+In scope: the five CloudFormation templates (replica, archive, export, send, events), the
+Python package ses_kit that runs in the Lambda functions and in two command line tools
+(verify, backfill), and the scripts deploy.sh, destroy.sh and empty_bucket.py.
+
+Out of scope: the business systems that call enqueue(); the SES identities, DNS and
+reputation management; the network path of recipients; Mail Manager features other than
+archiving; the security of the account itself (root user, organisation policies, CloudTrail,
+GuardDuty); long-term retention policy and legal hold decisions; the AWS services themselves.
+
+The kit does not process message content except to count recipients and to pass the SES
+SendEmail parameters on. Alerts carry masked addresses and no message bodies.
+
+
+DATA AND TRUST BOUNDARIES
+
+Data kept by the kit:
+  - Message content and headers in the Mail Manager archives (encrypted with the archive KMS
+    key, retention you choose).
+  - The same messages as .eml files plus a -meta.json file each, in the export bucket
+    (SSE-KMS with the same key) and, when replication is on, in the replica bucket (SSE-KMS
+    with the replica key, in the second Region).
+  - Message content in transit through the send stack: SQS queues and dead-letter queues
+    (SSE-KMS with the AWS managed key alias/aws/sqs, up to 14 days), and, for messages above
+    200,000 bytes, the payload bucket (SSE-S3, versioned, objects expire after 15 days and
+    old versions after 1 day).
+  - Message ids and times in the exporter state table (DynamoDB, SSE with the archive KMS
+    key), and caller-chosen dedupe ids in the duplicate-guard table (24 hours, same key).
+  - Masked alert text in SNS topics (not encrypted by default; see below).
+
+Trust boundaries:
+  1. Business systems to the queues: anyone with sqs:SendMessage on the queues can make the
+     dispatcher send mail. The kit sets no queue policy; IAM in your account decides.
+  2. Dispatcher role to SES: the role may send as any identity, configuration set and tenant
+     of the account in the Region (see IAM decisions).
+  3. SES service to the archive, the export bucket and the key: SES (Mail Manager) acts with
+     its own service principal; AWS documents that this path cannot carry aws:SourceAccount
+     style conditions (see IAM decisions).
+  4. Exporter role to the export bucket and key: the role needs write access to the export
+     destination because Mail Manager checks the caller's own S3 access.
+  5. Account to second Region: S3 replication copies objects with a replication role.
+  6. Operators: whoever can assume an administrator role, edit a key policy, or delete
+     retained resources is inside the trust boundary of the data.
+
+
+THREATS AND MITIGATIONS
+
+Format: threat / what the kit does / what remains.
+
+T-01 Someone reads archived or exported mail.
+  Does: archives, export bucket and replica bucket are encrypted with customer managed KMS
+  keys with rotation; all three buckets block public access; the buckets refuse plain HTTP
+  (a deny statement on aws:SecureTransport false); the key policy allows the account root
+  (so IAM governs use) and the SES service for archive use.
+  Remains: any principal in the account with S3 read and kms:Decrypt permission can read the
+  mail. Narrow IAM yourself. Access logging on the buckets is off unless you
+  name an existing log bucket (parameter AccessLogBucketName, see docs/operations.md and the
+  static analysis notes); CloudTrail data events are the other way to audit reads.
+
+T-02 Exported objects are changed or deleted.
+  Does: the export and replica buckets are versioned, so an overwrite or delete keeps the
+  earlier version. S3 Object Lock is an option (GOVERNANCE or COMPLIANCE) on both buckets.
+  The exporter and the backfill command never delete or overwrite an export; a repeat export
+  writes a new export id folder. The exporter role has no s3:DeleteObject.
+  Remains: Object Lock is off by default. Without it an administrator can delete versions or
+  the bucket. The kit compares counts only (verify), not content or checksums, so it cannot
+  show that an object is byte-for-byte unchanged. The replica is a copy made by replication,
+  not an independent original write. COMPLIANCE mode cannot be shortened or removed by
+  anyone until the retention ends, including the account root user; choose it deliberately.
+
+T-03 Mail is missing from the export.
+  Does: whole local-day windows; a settle delay after the day ends; the cursor moves only
+  after every slice of the day succeeded; a count check after each export detects the
+  silent truncation at MaxResults (measured: the service returns MaxResults + 1 messages
+  with state COMPLETED and no error) and splits the range; failed slices alert and block
+  the cursor; verify compares archive count and S3 count per day. Duplicates are preferred
+  to loss everywhere.
+  Remains: the count check relies on listing the .eml objects of one export; a message
+  that arrives in the archive after the day was exported plus the settle delay is not
+  exported until you re-export the day (inferred: verify then shows it as missing). Counts
+  equal does not prove equal content. verify reports unknown_capped where the archive search
+  is capped at one minute.
+
+T-04 A message is lost or sent twice on the sending path.
+  Does: SQS queues with dead-letter queues; the dispatcher deletes a message only after a
+  successful send, a duplicate hit or dead-lettering; transient errors back off and retry;
+  permanent errors go to the DLQ with the error code; a best-effort duplicate guard
+  (DynamoDB, 24 hours, lazy expiry) removes most duplicates; alarms on DLQ content, queue age,
+  paused sending and failed deletes.
+  Remains: a duplicate can be sent if the process stops between the send and the guard
+  write, or if both the guard write and the queue delete fail. A message enqueued twice
+  without a stable dedupe id is sent twice. Queues keep messages for 14 days.
+
+T-05 Someone sends mail through the kit that should not be sent.
+  Does: nothing beyond IAM. The queues have no resource policy; the dispatcher role is
+  limited to SES identities, configuration sets and tenants of this account and Region.
+  Remains: restrict sqs:SendMessage to the roles of your business systems, and restrict the
+  dispatcher role to your own identities (see IAM decisions).
+
+T-06 Recipient addresses leak through alerts and logs.
+  Does: alerts mask addresses (the first letter, three asterisks and the domain), including
+  address-like text in SES diagnostic codes; ShowAddresses is false by default; the export
+  alert and the final error carry the exception type only; dead letters keep the error code,
+  not the SES text; no message body is placed in an alert.
+  Remains: the SNS topics are not encrypted by default (the AWS managed SNS key cannot be
+  used because CloudWatch alarms cannot publish to a topic encrypted with it); use
+  AlertTopicKmsKeyId with a customer managed key and a key policy for CloudWatch (this
+  option is checked by template tests only). Email delivery of alerts leaves AWS. Lambda
+  logs can carry exception messages from AWS APIs. The masking pattern is conservative:
+  an address with an unusual quoted local part inside a diagnostic text may not be masked.
+  If you set ShowAddresses to true, addresses appear in clear text in alerts.
+
+T-07 Message content is exposed in the send stack.
+  Does: queues use SSE-KMS with the AWS managed key alias/aws/sqs; the payload bucket uses
+  SSE-S3, is versioned, blocks public access, refuses plain HTTP and expires objects after
+  15 days and noncurrent versions after 1 day; the dead-letter queues keep bodies for 14
+  days.
+  Remains: content is readable by principals that can read the queues, the DLQs or the
+  payload bucket. Neither the queues nor the payload bucket use a key of your own: the AWS
+  managed SQS key cannot be shared with another account and its policy cannot be changed.
+  Payloads are not deleted after a successful send (they expire by lifecycle). Use a
+  customer managed key if your policy requires one.
+
+T-08 Quota exhaustion or flooding stops sending.
+  Does: one shared egress paces sends below the account rate; the dispatcher stops when the
+  24-hour quota is used up or sending is paused, keeps messages in the queues and sets the
+  Paused metric; alarms on Paused, on the age of the oldest message and on dispatcher errors.
+  Remains: other senders in the account share the limit. The 24-hour quota path is
+  unit-tested only. A very large enqueue is held in the queues until it is sent; there is no
+  per-system quota.
+
+T-09 The suppression list hides undelivered mail.
+  Does: an EventBridge rule alerts on bounce and complaint events whose subtype starts with
+  "On" (for example OnAccountSuppressionList) and on reject events; a daily digest lists
+  addresses newly added to the account suppression list, because EventBridge delivery is
+  best effort.
+  Remains: one alert per event (a storm is possible); the digest does not show tenant lists;
+  tenant-scope events are inferred to match the rule, not tested: in T8 (one run each) an
+  address on the account list produced no OnAccountSuppressionList event under TENANT scope
+  and did under ACCOUNT scope, but no tenant suppression event was captured.
+
+T-10 A deployed function or package is replaced.
+  Does: the code package is uploaded to a private artifacts bucket (public access blocked,
+  plain HTTP refused) with a content hash in its name; the Lambda functions use only the
+  boto3 library that the runtime provides, so there is no third-party package to vendor.
+  Remains: the artifacts bucket is not versioned or locked; anyone who can write to it and
+  update the stacks can change the code. Deploy from a trusted machine.
+
+T-11 Retained data or keys are deleted by accident.
+  Does: the archives, buckets, KMS keys and the state table have a Retain policy; destroy.sh
+  deletes them only with --include-data, only if they carry the tag sample=ses-kit, and
+  schedules key deletion with the 7-day window (the shortest allowed). Buckets under
+  COMPLIANCE Object Lock cannot be emptied.
+  Remains: --include-data deletes the archives and the mail in them; it is for test
+  deployments. Scheduled key deletion makes archived and exported data unreadable once it
+  completes; cancel it in time if it was a mistake.
+
+
+IAM AND KEY POLICY DECISIONS
+
+Scoped, not wildcard: ses:StartArchiveExport and ses:GetArchiveExport (exporter role) name
+the two archive ARNs, arn:<partition>:ses:<region>:<account>:mailmanager-archive/<archive id>,
+built from the parameters ArchiveSgId and ArchiveHkId. Tested on 2026-12-16 in a real
+account, one run each: with a role whose policy listed only those two ARNs for both actions
+(plus the S3 and KMS statements of the template), StartArchiveExport on one of the two
+archives and GetArchiveExport of its export succeeded, and StartArchiveExport on a third
+archive was refused with AccessDeniedException ("no identity-based policy allows the
+ses:StartArchiveExport action"). A variant with GetArchiveExport on "*" also worked, so the
+narrow form is the default. The unit test in tests/unit/test_templates.py fails if either
+action goes back to "*". Operators who run backfill or verify with their own credentials use
+their own IAM, not this role.
+
+Wildcard resources that remain, and why each one is there:
+
+  - ses:GetAccount, Resource "*" (dispatcher role). The action reads the account sending
+    quota and has no resource type; the dispatcher needs it for the rate and the 24-hour
+    quota.
+  - ses:ListSuppressedDestinations, Resource "*" (digest role). Account-level list, no
+    resource type.
+  - ses:SendEmail on identity/*, configuration-set/* and tenant/* of this account and
+    Region (dispatcher role). The sender identity, the configuration set (which decides the
+    archive) and the tenant are chosen by the caller at enqueue time, so the template cannot
+    name them. A customer should replace the wildcards with its own identities.
+  - kms root statement (archive key, replica key): Principal is the account root user,
+    Action kms:*, Resource "*" in a key policy. In a key policy "*" means "this key". This is
+    the default key policy pattern: it lets IAM policies in the account govern the key and
+    keeps the key manageable. It is not an extra grant to the internet.
+  - Archive key, second statement for ses.amazonaws.com (kms:Decrypt, kms:GenerateDataKey*,
+    kms:DescribeKey) and a third statement for account identities through SES
+    (kms:ViaService is ses.<region>.amazonaws.com): needed so that SES can use the key to
+    write and read the archive.
+
+The archive policies carry no aws:SourceAccount (or aws:SourceArn) condition. AWS documents
+this in the SES Developer Guide, section "Permission policies for Email archiving": archiving
+does not support the confused-deputy condition keys aws:SourceArn, aws:SourceAccount,
+aws:SourceOrgID and aws:SourceOrgPaths. Instead Mail Manager tests, with forward access
+sessions, whether the calling identity has write permission to the export destination
+before it starts an export. The two statements for ses.amazonaws.com in the archive key
+policy and the two in the export bucket policy therefore have no such condition; the
+templates have comments with the same reference. What remains: the protection is that
+check, so any identity of the account with write permission on the bucket can have SES
+write there; keep that permission narrow.
+
+Export role S3 statements (exporter role): s3:ListBucket and s3:GetBucketLocation on the
+export bucket; s3:PutObject, s3:PutObjectAcl, s3:PutObjectTagging and s3:GetObject on objects
+in that bucket (not on any other bucket); kms:GenerateDataKey, kms:Decrypt and
+kms:DescribeKey on the archive key. These follow the AWS policy for archive export, because
+Mail Manager checks the caller's own access to the destination. The role can therefore
+write, overwrite (versions are kept) and read in the export bucket; it has no delete action.
+The counter uses only listing.
+
+DynamoDB key statements: both tables are encrypted with the archive key (a customer managed
+key). The exporter role already has kms:GenerateDataKey, kms:Decrypt and kms:DescribeKey on
+it; the dispatcher role has the same three on it for the duplicate-guard table, and on no
+other key. The key policy needs no change for this: the account root statement lets IAM
+policies grant these actions. DynamoDB creates grants on the key for the table owner, so the
+deploying identity needs kms:CreateGrant (an administrator has it; see docs/operations.md).
+The queues use the AWS managed key alias/aws/sqs, whose policy allows the principals of the
+account that may use SQS, so the dispatcher role has no kms statement for them.
+
+CloudWatch Logs key statement: the archive key policy lets the service principal
+logs.<region>.amazonaws.com use the key (Encrypt, Decrypt, ReEncrypt*, GenerateDataKey*,
+Describe*) only when the encryption context names a log group /aws/lambda/<prefix>-* of the
+account and Region (CloudWatch Logs documentation, "Encrypt log data in CloudWatch Logs
+using AWS KMS"). Each function's managed policy has a kms statement on the archive key for logging that is
+limited by kms:ViaService to logs.<region>.amazonaws.com. Every role's statements
+are in an AWS::IAM::ManagedPolicy attached to that role, none inline.
+
+Other statements: each Lambda role may write only to its own log group; each may also send
+to the function dead-letter queue of its stack and to no other queue it was not given; sns:Publish only to
+its own topic; DynamoDB GetItem and PutItem only on its own table; SQS actions only on the
+named queues (the dispatcher can send to the two DLQs and not to the main queues); s3:GetObject
+only under payloads/ of the payload bucket. The replication role is limited to the export
+bucket (read, replicate), the replica bucket (replicate) and the two keys (Decrypt on the
+archive key; Encrypt and GenerateDataKey on the replica key). Roles are not given
+iam:PassRole or any IAM action. CloudFormation runs with the identity of the person who
+deploys; the deploy needs CAPABILITY_IAM.
+
+
+LIMITATIONS
+
+  - Counts, not content: verify cannot show that an exported object equals the archived
+    message.
+  - Object Lock is optional and off by default; the replica is a copy.
+  - The kit does not keep any data class only in one Region: archives and the original
+    export are in the SES Region; the replica receives a copy of the whole export bucket.
+  - Single dispatcher, single exporter (reserved concurrency 1); no sharding.
+  - Not exercised in a real account: the quota pause, alarm notification by email, the
+    alert-topic KMS option, Object Lock modes, expiry of payload objects, delivery of S3
+    access logs, a deployment with VPC settings, adding the AccessControl property to an
+    existing bucket, and updates of an existing stack for SSE-SQS to SSE-KMS, the DynamoDB
+    switch to the customer managed key and the inline to managed policy swap. These are
+    checked by unit tests, template tests, cfn-lint and the scanners only.
+  - Seen once in a real account (T8: one fresh deployment, ap-southeast-1 with the replica
+    in ap-east-1, one run each, see the README): the queues with alias/aws/sqs, the archive
+    key and point-in-time recovery on both DynamoDB tables, payload bucket versioning and its
+    two lifecycle rules, the function dead-letter queue of the alert function with its alarm
+    (notification through SNS to an SQS queue), encrypted log groups, the empty VpcConfig,
+    AccessControl Private on all six buckets, one 300,000-byte message through the payload
+    bucket, and the TENANT scope seen by behaviour only (an address on the account list
+    produced no suppression event under TENANT and did under ACCOUNT).
+  - Dedupe is best effort; duplicates are preferred to loss.
+  - The test account was used with the SES mailbox simulator; the suppression test used one
+    example.com address on the account suppression list.
+  - The list of known limitations in docs/architecture.md applies.
+
+
+STATIC ANALYSIS NOTES
+
+The checks below were run on the exported tree (git archive of HEAD), so only tracked files
+were scanned. No finding is hidden by an inline suppression comment (no "nosec" or similar).
+Findings that were fixed need no entry here.
+
+Scanner versions: Checkov 3.4.14, cfn-guard 3.4.0 with the AWS Guard Rules Registry copy of
+2026-12-03 (the all-rules file), Semgrep 1.187.0, Bandit 1.9.4, cfn-lint 1.61.0.
+
+Clean, no findings:
+  - Bandit on src and scripts: 0 issues (low, medium and high).
+  - Semgrep (rule sets p/default and p/python, plus the subprocess audit rule, with
+    --x-ignore-semgrepignore-files so that tests are scanned) on the exported tree: 1 finding,
+    in test code, see N-03. The "auto" configuration was not run again (it needs metrics on).
+  - ShellCheck (-x) on scripts/*.sh: no findings.
+  - cfn-lint 1.61.0 on template/*.yaml with "-i W1030 W3045 --": no findings. W1030 and W3045
+    are ignored on the command line (deploy.sh does the same), see N-01 and N-04.
+
+N-01 cfn-lint W1030, template/archive.yaml, resource ReplicationPolicy, statement 5, Resource:
+  !Ref ReplicaKeyArn does not match the ARN pattern "when Ref is resolved". The linter
+  resolves the parameter to its default, the empty string, which means "no replica". The
+  resource has the condition HasReplica, so the Ref is only used when the parameter holds an
+  ARN. False positive; ignored with -i W1030, not in the file.
+
+N-02 Bandit on test code (not run by default on tests; run with "bandit -r tests"):
+  - B101 (assert) x812: pytest assertions.
+  - B311 x2, tests/unit/test_dispatcher.py:136 and tests/unit/test_errors.py:52:
+    random.Random(seed) gives a deterministic jitter in tests. The code under test uses the
+    random module only to spread retry delays; it is not a security value.
+  - B404 tests/unit/test_scripts.py:10 and B603 tests/unit/test_scripts.py:95: the test
+    runs deploy.sh and destroy.sh with --dry-run against a fake aws program in a temporary
+    directory. The command is a list that starts with literals ("/usr/bin/env", "bash"), no
+    shell; the script name comes from the test itself, no external input. Bandit reports
+    every subprocess call without a shell as B603, whatever the arguments, so this stays.
+
+N-03 Semgrep, 1 finding, in test code:
+  - non-literal-import (importlib.import_module), tests/unit/test_templates.py:90: the test
+    imports the Lambda handler module named in each template to check that the handler
+    exists; the module names come from the repository's own templates. Test-only.
+  The subprocess audit finding on tests/unit/test_scripts.py is gone: the call now passes a
+  list that starts with a string literal ("/usr/bin/env", "bash", script, ...), which that rule
+  accepts. The test still runs the real scripts under the fake aws.
+
+N-04 Checkov and cfn-guard on the templates (the checks the sample release process runs),
+  measured on the exported tree after the second round of fixes. Checkov: 4 failed checks
+  remain, all CKV_AWS_173. cfn-guard with the local registry copy (2026-12-03) plus the rule
+  S3_BUCKET_NO_PUBLIC_RW_ACL, which that copy lacks (its text was read from the registry
+  repository and added to the local rule file): 5 failing resource and rule pairs remain,
+  named below. The registry used by the release scan has two more rules that the local copy
+  lacks (SQS_QUEUE_KMS_MASTER_KEY_ID_RULE, DYNAMODB_TABLE_ENCRYPTED_KMS); their settings were
+  fixed but not measured locally.
+
+  Left on purpose:
+  - CKV_AWS_173 (all four functions): environment variables hold names, ids and numbers, no
+    secret. The default encryption at rest with the AWS managed key applies. Accepted. Use
+    a customer managed key if your policy requires it. The release scan does not run this check.
+  - cfn-guard S3_BUCKET_DEFAULT_LOCK_ENABLED (all three buckets): the rule wants Object Lock
+    on. Object Lock is off by default and on by parameter (ObjectLockMode) on the export and
+    replica buckets, because COMPLIANCE mode is irreversible until the retention ends and a
+    default of the sample must not set that. The export bucket and the replica bucket hold
+    the archived mail: for regulated use, enable Object Lock on them (deploy.sh
+    --object-lock GOVERNANCE or COMPLIANCE). The payload bucket holds transient payloads that
+    expire after 15 days; it has no lock.
+  - cfn-guard S3_BUCKET_REPLICATION_ENABLED (replica.yaml ReplicaBucket and send.yaml
+    PayloadBucket): the replica bucket is the destination, and the payload bucket is
+    transient. The export bucket replicates when you give it a replica. Accepted.
+
+  Fixed or cleared, with the reason a scanner passes (see "IAM AND KEY POLICY DECISIONS" for
+  the key statements). A scanner passing means the property exists, not that the control was
+  proved to work. Items marked "seen once in T8" ran in one real deployment (one run, see
+  the README); items marked "not exercised" were not deployed.
+  - CKV_AWS_27 / SQS_QUEUE_KMS_MASTER_KEY_ID_RULE: all seven queues (five in the send
+    stack, one function dead-letter queue each in export and events) use KmsMasterKeyId
+    alias/aws/sqs (the AWS managed key) and SqsManagedSseEnabled false, so the choice of
+    key is stated and the two settings do not conflict. Seen once in T8: the queues report
+    alias/aws/sqs, and the function dead-letter queues also report SqsManagedSseEnabled false.
+  - CKV_AWS_119 / DYNAMODB_TABLE_ENCRYPTED_KMS: both tables use SSEType KMS with the archive
+    key (parameter KeyArn on the send stack, passed by deploy.sh from the archive stack).
+    Seen once in T8: both tables report SSEType KMS with the archive key.
+  - CKV_AWS_28 / DYNAMODB_PITR_ENABLED: the duplicate-guard table has point-in-time recovery.
+    Seen once in T8: point-in-time recovery is ENABLED on the state table and on the
+    duplicate-guard table.
+  - CKV_AWS_21 / S3_BUCKET_VERSIONING_ENABLED: the payload bucket is versioned; lifecycle
+    rules expire noncurrent versions after 1 day and remove delete markers that have no
+    version behind them. Seen once in T8: the bucket is versioned (1 version after the
+    send test) and has both lifecycle rules; expiry itself was not observed.
+  - CKV_AWS_18 and cfn-guard S3_BUCKET_LOGGING_ENABLED: each bucket has a LoggingConfiguration
+    that is set only when the parameter AccessLogBucketName is not empty. The kit creates no
+    log bucket (it would be flagged itself, and a bucket must not log to itself). Both
+    scanners test only that the property exists, so they pass. A deployment WITHOUT
+    AccessLogBucketName still has no access logging: the scan result does not say that
+    logging is on. For the export and replica buckets, which hold archived mail, a customer
+    should pass a log bucket (deploy.sh --access-log-bucket and --replica-access-log-bucket;
+    conditions in docs/operations.md) or enable CloudTrail S3 data events, since reads of
+    archived mail are an audit topic. Seen once in T8: S3 accepted the LoggingConfiguration
+    on the export, payload and replica buckets. About 45 minutes after the first requests no
+    log object had been delivered to the SG log bucket (delivery is best effort and can take
+    hours), so delivery of access logs is not proven and not exercised.
+  - cfn-guard IAM_NO_INLINE_POLICY_CHECK (five roles): every role has no inline policy; its
+    statements are in a separate AWS::IAM::ManagedPolicy attached with ManagedPolicyArns, with
+    the same statements and resource scoping as before. The managed policy is written for that
+    role only and is removed with it. Seen once in T8: a fresh deployment with ManagedPolicyArns
+    succeeded; the swap from inline to managed policies on an existing stack was not tested.
+  - CKV_AWS_116 and cfn-guard LAMBDA_DLQ_CHECK (all four functions): each stack with functions
+    has a queue <prefix>-<stack>-function-dlq (encrypted, 14 days) as the DeadLetterConfig
+    target, the role may send to it, and an alarm watches it. Retries of an asynchronous
+    invocation are 0 for the exporter and the dispatcher (the next scheduled run repeats the
+    work) and 2 for the alert and digest functions, and MaximumEventAgeInSeconds is 3600
+    (AWS::Lambda::EventInvokeConfig). Each function depends on its managed policy so that the
+    permission to send to the queue exists before Lambda checks the target. The
+    dead-letter queue holds the failed event, not mail. Seen once in T8: all four functions
+    report the DeadLetterConfig, the EventInvokeConfig values above were set, the permission
+    check at create did not fail, and one asynchronous invoke of the alert function with a
+    payload that raises landed in the events function dead-letter queue after its retries
+    with the error message attribute (the alarm went to ALARM). The other three functions
+    were not invoked that way.
+  - CKV_AWS_158 and cfn-guard CLOUDWATCH_LOG_GROUP_ENCRYPTED (four log groups): KmsKeyId is the
+    archive key. The key policy statement for logs.<region>.amazonaws.com is limited by the
+    encryption context to the log groups /aws/lambda/<prefix>-* of the account and Region.
+    The logs carry metric lines, exception names and ids, not message bodies. Seen once in
+    T8: all four log groups have a kmsKeyId, the dispatcher log group held events and the
+    custom metrics appeared, so writes into the encrypted groups worked. Updating an
+    existing installation to encrypted log groups was not tested.
+  - CKV_AWS_115 and cfn-guard LAMBDA_CONCURRENCY_CHECK (events functions): reserved
+    concurrency 5 (alert) and 1 (digest), literals in the template because the guard rule
+    compares the value with 0 and cannot read a parameter reference (measured). This takes
+    from the account pool; see docs/operations.md. The exporter and the dispatcher keep 1.
+  - CKV_AWS_117 and cfn-guard LAMBDA_INSIDE_VPC (all four functions): VPC is optional.
+    SubnetIds and SecurityGroupIds are parameters (default empty; a template rule requires both
+    or neither) and VpcConfig gives each list only when HasVpc is true and an empty list
+    otherwise, with the managed policy AWSLambdaVPCAccessExecutionRole attached
+    under the same condition. Both scanners pass because the properties exist; a default
+    deployment is NOT in a VPC (seen once in T8: the functions report an empty VpcId). The
+    functions call only AWS service endpoints, so a VPC needs
+    NAT or interface endpoints for each of them (docs/operations.md lists them). A customer
+    with a network policy should deploy with --subnet-ids and --security-group-ids. A
+    deployment with SubnetIds and SecurityGroupIds was not exercised. A default deployment
+    sends an empty VpcConfig, which CloudFormation accepted in T8 (one deployment).
+  - cfn-guard S3_BUCKET_NO_PUBLIC_RW_ACL (all three buckets): AccessControl: Private. S3
+    buckets are created with ACLs disabled (Object Ownership BucketOwnerEnforced) unless
+    OwnershipControls enables them, and for such a bucket Private is the only AccessControl
+    value that deploys (AWS::S3::Bucket documentation). The templates set no OwnershipControls,
+    so ACLs stay disabled and nothing changes in who can write; public access is also blocked
+    by PublicAccessBlockConfiguration. cfn-lint reports W3045 (legacy property) for it;
+    deploy.sh and the documented command ignore W3045 on the command line, as for W1030.
+    Seen once in T8: all six buckets report the ACL FULL_CONTROL for the owner only
+    (AccessControl Private accepted at create).
+    Not exercised on an existing stack: updating a bucket created without the property is a
+    no-interruption update, but whether CloudFormation then sends a PutBucketAcl that S3
+    refuses with ACLs disabled was not tested.
+
+  The one suppression in the templates, and why:
+  - cfn-guard S3_BUCKET_SSL_REQUESTS_ONLY (all three bucket policies): each bucket policy has a
+    Deny on aws:SecureTransport false for the bucket and its objects. The rule compares every
+    statement of the bucket policy with one literal statement: no Sid, Resource "*", and the
+    boolean false. Tested once on 2026-12-07 in a throwaway stack in ap-southeast-1: a bucket
+    policy with exactly that statement is rejected by S3 ("Policy has invalid resource",
+    status 400), so the shape the rule asks for cannot be deployed. The policies here name the
+    bucket and its objects, deploy, and deny plain HTTP. The export bucket policy also needs
+    the Mail Manager (ses.amazonaws.com) statements, so it can never equal a TLS-only
+    statement. The rule documents its own skip, and the three BucketPolicy resources carry
+    Metadata guard SuppressedRules for exactly this rule id, each with a comment above it. It
+    is a scanner setting for a rule that cannot be met, not a hidden finding; the real Deny
+    statement is in place and a unit test checks it for every bucket policy and checks that no
+    other resource and no other rule id is suppressed.
+
+N-05 The sample check preflight, when run in the working directory, also lists names and
+  patterns inside the ignored .venv directory and untracked build output. They are not
+  tracked content; the same check on the exported tree is the one that applies.

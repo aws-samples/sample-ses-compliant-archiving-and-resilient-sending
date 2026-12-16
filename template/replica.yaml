@@ -1,0 +1,133 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SES kit - replica stack. Deploy in the Region that holds the replica copy of the archive
+  export (for example ap-east-1). It creates a KMS key and a versioned, encrypted bucket that
+  the archive stack replicates into.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: sampletest
+    AllowedPattern: "^[a-z][a-z0-9-]{2,20}$"
+    Description: Lowercase prefix for every resource name.
+  ObjectLockMode:
+    Type: String
+    Default: NONE
+    AllowedValues: [NONE, GOVERNANCE, COMPLIANCE]
+    Description: >-
+      S3 Object Lock default retention for the replica. COMPLIANCE cannot be shortened or removed
+      by anyone, including the account root user, until the retention ends.
+  ObjectLockDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    MaxValue: 36500
+  AccessLogBucketName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$"
+    Description: >-
+      Optional. Name of an existing bucket that receives S3 server access logs for the replica bucket. It must be in the
+      same Region and account as this stack, grant s3:PutObject to logging.s3.amazonaws.com, use SSE-S3 (not
+      SSE-KMS) and have no Object Lock default retention. Leave empty for no access logging.
+
+Conditions:
+  HasAccessLog: !Not [!Equals [!Ref AccessLogBucketName, ""]]
+  LockOn: !Not [!Equals [!Ref ObjectLockMode, NONE]]
+
+Resources:
+  ReplicaKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "${NamePrefix} archive replica key"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ReplicaKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${NamePrefix}-replica"
+      TargetKeyId: !Ref ReplicaKey
+
+  ReplicaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${NamePrefix}-replica-${AWS::AccountId}-${AWS::Region}"
+      # ACLs stay disabled (no OwnershipControls, so BucketOwnerEnforced); Private is the only AccessControl value that deploys that way.
+      AccessControl: Private
+      VersioningConfiguration:
+        Status: Enabled
+      ObjectLockEnabled: !If [LockOn, true, !Ref AWS::NoValue]
+      ObjectLockConfiguration: !If
+        - LockOn
+        - ObjectLockEnabled: Enabled
+          Rule:
+            DefaultRetention:
+              Mode: !Ref ObjectLockMode
+              Days: !Ref ObjectLockDays
+        - !Ref AWS::NoValue
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: "aws:kms"
+              KMSMasterKeyID: !GetAtt ReplicaKey.Arn
+      LoggingConfiguration: !If
+        - HasAccessLog
+        - DestinationBucketName: !Ref AccessLogBucketName
+          LogFilePrefix: !Sub "${AWS::StackName}/replica-bucket/"
+        - !Ref AWS::NoValue
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - {Key: sample, Value: ses-kit}
+
+  ReplicaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    # The cfn-guard rule wants Resource "*", which S3 rejects in a bucket policy; the real Deny below names the bucket and its objects (docs/threat-model.txt).
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_SSL_REQUESTS_ONLY
+    Properties:
+      Bucket: !Ref ReplicaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub "${ReplicaBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+Outputs:
+  ReplicaBucketArn:
+    Value: !GetAtt ReplicaBucket.Arn
+  ReplicaBucketName:
+    Value: !Ref ReplicaBucket
+  ReplicaKeyArn:
+    Value: !GetAtt ReplicaKey.Arn

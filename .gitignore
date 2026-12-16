@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+.state/
+config.env
+params.json
+tests/out/
+build/
+*.zip
+tests/integration/config.env
